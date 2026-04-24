@@ -1,0 +1,161 @@
+# HNAS Event Overlay Dictionary
+#
+# HNAS already provides CAUSE: and RESOLUTION: via `event-log-show --explain`,
+# so we do NOT duplicate that content here. This file is a thin overlay that
+# adds what the agent needs beyond what HNAS tells us:
+#
+#   - name:                stable snake_case identifier for the event
+#   - category:            coarse grouping (hardware.fc, directory_services, ...)
+#   - playbook:            name of the investigation playbook to run on this code
+#                          (null means "no investigation needed — purely informational")
+#   - resource_regex:      regex to extract the "resource" from the message for grouping.
+#                          Events with the same code + same extracted resource become
+#                          one incident no matter how many times they fire.
+#   - severity_override:   demote/promote HNAS's severity (rarely needed)
+#   - correlates_with:     codes that are part of the same story (used later for
+#                          cross-code incident merging — v2)
+#   - dedup_window_hours:  hint to the reporter not to re-alert within this window
+#                          (v2 — not enforced yet)
+#
+# Start small. Add codes as you encounter them on real clusters.
+
+overlays:
+  # ------------------------------------------------------------------
+  # Config / alerting (mostly noise, but worth tracking)
+  # ------------------------------------------------------------------
+  "8462":
+    name: smu_no_email_profile
+    category: config.alerting
+    playbook: null
+    dedup_window_hours: 168   # one report per week
+
+  # ------------------------------------------------------------------
+  # Directory services — LDAP, NIS, AD
+  # ------------------------------------------------------------------
+  "6629":
+    name: nis_ldap_domain_mismatch
+    category: directory_services
+    playbook: directory_services_investigation
+    correlates_with: ["6637", "6638"]
+    resource_regex: "EVS \\d+"
+
+  "6637":
+    name: nis_ldap_unreachable
+    category: directory_services
+    playbook: directory_services_investigation
+    correlates_with: ["6629"]
+    resource_regex: "EVS\\s+\\d+"
+
+  # ------------------------------------------------------------------
+  # FC / SCSI — redundancy, path state, device support
+  # ------------------------------------------------------------------
+  "4026":
+    name: fc_redundancy_lost
+    category: hardware.fc
+    playbook: fc_redundancy_investigation
+    correlates_with: ["4708", "4024", "3992"]
+    resource_regex: "Port \\d+ HPort \\d+"
+
+  "4024":
+    name: scsi_lun_illegal_request
+    category: hardware.fc
+    playbook: fc_redundancy_investigation
+    resource_regex: "SCSI port \\d+"
+
+  "4708":
+    name: fc_ports_unbalanced
+    category: hardware.fc
+    playbook: null   # downstream symptom of 4026; don't investigate separately
+
+  "3992":
+    name: scsi_lun_unsupported
+    category: hardware.scsi
+    playbook: fc_redundancy_investigation
+    correlates_with: ["3991", "4024"]
+    resource_regex: "SCSI port \\d+"
+
+  "3991":
+    name: scsi_lun_restored
+    category: hardware.scsi
+    playbook: null   # resolution signal — pairs with 3992
+    correlates_with: ["3992"]
+    resource_regex: "SCSI port \\d+"
+
+  "3969":
+    name: scsi_vendor_details_changed
+    category: hardware.scsi
+    playbook: null
+
+  "3971":
+    name: fc_port_login
+    category: hardware.fc
+    playbook: null
+
+  "2053":
+    name: fcp_nexus_selected
+    category: hardware.fc
+    playbook: null
+
+  # ------------------------------------------------------------------
+  # File system lifecycle
+  # ------------------------------------------------------------------
+  "6753":
+    name: fs_mounted_rw
+    category: filesystem.lifecycle
+    playbook: null
+    resource_regex: "\\(\\S+\\)"
+
+  "6751":
+    name: fs_unmounted
+    category: filesystem.lifecycle
+    playbook: null
+    resource_regex: "\\(\\S+\\)"
+
+  "6902":
+    name: fs_premount_checks_passed
+    category: filesystem.lifecycle
+    playbook: null
+
+  # ------------------------------------------------------------------
+  # Snapshots (high-volume, always low priority)
+  # ------------------------------------------------------------------
+  "7153":
+    name: snapshot_created
+    category: snapshot
+    playbook: null
+    resource_regex: "on file system \"\\S+\""
+
+  "7154":
+    name: snapshot_marked_for_deletion
+    category: snapshot
+    playbook: null
+    resource_regex: "on file system \"\\S+\""
+
+  "7155":
+    name: snapshot_deleted
+    category: snapshot
+    playbook: null
+    resource_regex: "on file system \"\\S+\""
+
+
+# ----------------------------------------------------------------------
+# Playbook definitions — which tools to run when a given playbook fires.
+# These are consumed by the LLM investigator (next build step).
+# ----------------------------------------------------------------------
+playbooks:
+  fc_redundancy_investigation:
+    goal: Characterize the FC link failure and assess blast radius
+    tools:
+      - fc_link_status
+      - fc_host_port_load
+      - scsi_devices
+      - fc_ports_verbose
+
+  directory_services_investigation:
+    goal: Diagnose LDAP/NIS/AD configuration or connectivity issues
+    tools:
+      - ldap_server_list
+      - ldap_stats
+      - nis_ldap_mode
+      - cifs_dc_stats
+      - cifs_errors
